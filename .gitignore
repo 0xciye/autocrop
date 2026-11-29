@@ -3,6 +3,6 @@
 /.agents/
 *.pdb
 *.log
-config.toml
+/config.toml
 captures/
 logs/
