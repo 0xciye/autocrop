@@ -1,0 +1,106 @@
+[package]
+name = "autocrop"
+version = "0.1.0"
+edition = "2024"
+description = "Windows High-Performance Screen Capture & AI Dataset Collector"
+license = "MIT"
+
+[lib]
+name = "autocrop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "autocrop"
+path = "src/main.rs"
+
+[[bin]]
+name = "autocrop-capture"
+path = "src/bin/capture_only.rs"
+
+[[bin]]
+name = "autocrop-bench"
+path = "src/bin/benchmark.rs"
+
+[dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "half",
+    "api-17",
+    "load-dynamic",
+    "directml",
+    "cuda",
+    "tensorrt",
+    "openvino",
+] }
+half = "2.7"
+png = "0.18"
+crossbeam-channel = "0.5"
+rayon = "1.11"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+directories = "6"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.xxhash-rust]
+opt-level = 3

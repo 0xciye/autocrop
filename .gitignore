@@ -1,0 +1,8 @@
+/target/
+/dist/
+/.agents/
+*.pdb
+*.log
+config.toml
+captures/
+logs/

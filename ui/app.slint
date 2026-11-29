@@ -1,0 +1,1265 @@
+import { ScrollView } from "std-widgets.slint";
+import {
+    Theme,
+    SectionTitle,
+    FieldLabel,
+    ActionButton,
+    PresetChip,
+    ToggleSwitch,
+    TextField,
+    SelectBox,
+    StatusBanner,
+} from "theme.slint";
+
+export { Theme }
+
+export struct ClassChipItem {
+    id: int,
+    name: string,
+    selected: bool,
+}
+
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 30px;
+    min-width: 76px;
+    border-radius: Theme.radius-control;
+    border-width: focus-scope.has-focus ? 2px : 1px;
+    border-color: focus-scope.has-focus
+        ? Theme.accent
+        : active ? Theme.accent : transparent;
+    background: active
+        ? Theme.accent-subtle
+        : touch.has-hover ? Theme.control-hover : transparent;
+
+    animate background { duration: 120ms; }
+
+    focus-scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus-scope.focus();
+            focus-scope.clear-focus();
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-family: Theme.font-ui;
+            font-size: 12.5px;
+            font-weight: active ? 600 : 500;
+            color: active ? Theme.accent-text : Theme.text-primary;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component CompactStat inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <string> tone: "default";
+    spacing: 5px;
+    alignment: start;
+
+    Text {
+        text: root.label;
+        font-family: Theme.font-ui;
+        font-size: 11px;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.value;
+        font-family: Theme.font-mono;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: tone == "success"
+            ? Theme.success-text
+            : tone == "warning"
+                ? Theme.warning-text
+                : tone == "danger"
+                    ? Theme.danger-text
+                    : Theme.text-primary;
+        vertical-alignment: center;
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <bool> capture-only-mode: false;
+    title: capture-only-mode
+        ? "AutoCrop Capture"
+        : "AutoCrop: Capture & AI Filter";
+    icon: @image-url("../assets/autocrop.png");
+    min-width: capture-only-mode ? 680px : 740px;
+    min-height: capture-only-mode ? 480px : 520px;
+    preferred-width: capture-only-mode ? 780px : 860px;
+    preferred-height: capture-only-mode ? 540px : 590px;
+    background: Theme.canvas;
+
+    // Navigation: 0 = Capture, 1 = AI Filter & Dataset (Full only), 3 = Settings
+    in-out property <int> active-page: 0;
+    in-out property <bool> dark-mode: true;
+    in-out property <string> banner-message: "";
+    in-out property <string> banner-tone: "info";
+
+    // Capture page state
+    in-out property <bool> capture-running: false;
+    in-out property <image> preview-image;
+    in-out property <bool> has-preview: false;
+    in-out property <string> crop-rect-summary: "640x640 at (640, 220)";
+    in-out property <string> monitor-summary: "1920x1080 @ 100%";
+    in-out property <[string]> monitor-list: ["Display 1 [Primary]"];
+    in-out property <int> selected-monitor-idx: 0;
+    in-out property <int> crop-size: 640;
+    in-out property <string> custom-crop-text: "640";
+    in-out property <string> crop-validation-error: "";
+    in-out property <string> fps-text: "10";
+    in-out property <string> interval-ms-text: "100";
+    in-out property <int> active-fps-preset: 10;
+    in-out property <string> output-dir: "";
+    in-out property <bool> include-cursor: false;
+    in-out property <bool> skip-duplicates: true;
+    in-out property <string> max-saved-text: "0";
+    in-out property <int> stop-flush-idx: 0;
+
+    // Live telemetry
+    in-out property <string> stat-fps: "0.0 / 10.0";
+    in-out property <string> stat-saved: "0";
+    in-out property <string> stat-filtered-out: "0";
+    in-out property <string> stat-dropped: "0";
+    in-out property <string> stat-duplicates: "0";
+    in-out property <string> stat-queue: "0 / 16";
+    in-out property <string> stat-capture-ms: "0.0 ms";
+    in-out property <string> stat-crop-ms: "0.0 ms";
+    in-out property <string> stat-ai-ms: "N/A";
+    in-out property <string> stat-png-ms: "0.0 ms";
+    in-out property <string> stat-disk-mb-s: "0.0 MB/s";
+    in-out property <string> stat-cpu: "N/A";
+    in-out property <string> stat-gpu: "N/A";
+    in-out property <string> stat-ram: "0 MB";
+    in-out property <string> stat-vram: "N/A";
+    in-out property <string> stat-disk-free: "N/A";
+    in-out property <string> stat-active-ep: "Not Loaded";
+    in-out property <string> stat-active-backend: "Idle";
+
+    // AI Filter & Batch Dataset state
+    in-out property <bool> ai-enabled: false;
+    in-out property <bool> ai-realtime-enabled: false;
+    in-out property <string> model-path: "";
+    in-out property <string> labels-path: "";
+    in-out property <int> model-arch-idx: 0;
+    in-out property <string> model-input-w-text: "640";
+    in-out property <string> model-input-h-text: "640";
+    in-out property <int> color-order-idx: 0;
+    in-out property <string> conf-threshold-text: "0.50";
+    in-out property <string> iou-threshold-text: "0.45";
+    in-out property <string> min-objects-text: "1";
+    in-out property <[ClassChipItem]> model-classes: [];
+    in-out property <string> selected-classes-summary: "Select an .onnx model to automatically read its classes.";
+    in-out property <int> provider-idx: 0;
+    in-out property <string> batch-size-text: "8";
+    in-out property <bool> model-inspecting: false;
+    in-out property <string> model-status-text: "No ONNX model selected yet. Click Select .onnx Model to load classes automatically.";
+    in-out property <string> model-status-tone: "info";
+    in-out property <string> hardware-probe-summary: "";
+
+    in-out property <string> batch-folder: "";
+    in-out property <bool> batch-include-subfolders: false;
+    in-out property <bool> batch-dry-run: true;
+    in-out property <bool> batch-running: false;
+    in-out property <bool> batch-paused: false;
+    in-out property <float> batch-progress: 0.0;
+    in-out property <string> batch-total: "0";
+    in-out property <string> batch-processed: "0";
+    in-out property <string> batch-valid: "0";
+    in-out property <string> batch-invalid: "0";
+    in-out property <string> batch-deleted: "0";
+    in-out property <string> batch-errors: "0";
+    in-out property <string> batch-speed: "0.0 img/s";
+    in-out property <string> batch-eta: "N/A";
+    in-out property <string> batch-status-text: "Ready. Select a model and folder, then click Start Filtering.";
+    in-out property <string> batch-audit-log: "None";
+
+    in-out property <bool> show-delete-confirm: false;
+    in-out property <string> delete-confirm-summary: "";
+
+    // Settings state
+    in-out property <string> hotkey-text: "F9";
+    in-out property <string> hotkey-status: "Active";
+    in-out property <int> png-encoder-idx: 0;
+    in-out property <int> png-compression-idx: 1;
+    in-out property <string> queue-size-text: "16";
+    in-out property <string> encoder-workers-text: "0";
+    in-out property <string> preview-fps-text: "15";
+    in-out property <string> min-disk-mb-text: "2048";
+    in-out property <[string]> gpu-list: ["GPU 0 (Default)"];
+    in-out property <int> selected-gpu-idx: 0;
+    in-out property <string> ort-dll-path: "";
+
+    // Callbacks wired to Rust AppController
+    callback toggle-capture();
+    callback toggle-theme();
+    callback monitor-selected(int);
+    callback refresh-monitors();
+    callback select-crop-preset(int);
+    callback apply-custom-crop(string);
+    callback select-fps-preset(int);
+    callback apply-fps(string);
+    callback apply-interval-ms(string);
+    callback browse-output-dir();
+    callback open-output-dir();
+    callback capture-options-changed();
+
+    callback browse-model-file();
+    callback browse-labels-file();
+    callback inspect-model();
+    callback toggle-class-filter(int);
+    callback select-all-classes();
+    callback clear-class-filter();
+    callback ai-settings-changed();
+
+    callback browse-batch-folder();
+    callback open-batch-folder();
+    callback scan-batch-folder();
+    callback request-start-batch();
+    callback confirm-permanent-delete();
+    callback cancel-delete-confirm();
+    callback toggle-pause-batch();
+    callback cancel-batch();
+    callback batch-options-changed();
+
+    callback apply-hotkey(string);
+    callback browse-ort-dll();
+    callback save-settings();
+    callback reset-settings();
+
+    changed dark-mode => {
+        Theme.dark = root.dark-mode;
+    }
+
+    focus-sink := FocusScope {
+        width: 0px;
+        height: 0px;
+    }
+
+    function dismiss-focus() {
+        focus-sink.focus();
+        focus-sink.clear-focus();
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down {
+                root.dismiss-focus();
+            }
+        }
+    }
+
+    VerticalLayout {
+        // Compact Top Navigation & Action Bar (48px)
+        Rectangle {
+            height: 48px;
+            background: Theme.rail;
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 10px;
+                alignment: space-between;
+
+                // Brand mark + compact tabs
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Image {
+                            width: 24px;
+                            height: 24px;
+                            y: (parent.height - self.height) / 2;
+                            source: @image-url("../assets/autocrop.png");
+                            image-fit: contain;
+                        }
+
+                        Text {
+                            text: root.capture-only-mode ? "AutoCrop Capture" : "AutoCrop";
+                            font-family: Theme.font-ui;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text-primary;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 1px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        background: Theme.border;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        y: (parent.height - 30px) / 2;
+                        height: 30px;
+
+                        TabButton {
+                            label: "Capture";
+                            active: root.active-page == 0;
+                            clicked => { root.active-page = 0; }
+                        }
+                        if !root.capture-only-mode: TabButton {
+                            label: "AI Filter";
+                            active: root.active-page == 1;
+                            clicked => { root.active-page = 1; }
+                        }
+                        TabButton {
+                            label: "Settings";
+                            active: root.active-page == 3;
+                            clicked => { root.active-page = 3; }
+                        }
+                    }
+                }
+
+                // Right global controls: Theme toggle + Primary Capture Toggle
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    y: (parent.height - 32px) / 2;
+                    height: 32px;
+
+                    ActionButton {
+                        label: root.dark-mode ? "Light" : "Dark";
+                        height: 30px;
+                        min-width: 58px;
+                        clicked => {
+                            root.dark-mode = !root.dark-mode;
+                            root.toggle-theme();
+                        }
+                    }
+
+                    ActionButton {
+                        label: root.capture-running
+                            ? "Stop (" + (root.hotkey-text == "" ? "Off" : root.hotkey-text) + ")"
+                            : "Start Capture (" + (root.hotkey-text == "" ? "Go" : root.hotkey-text) + ")";
+                        variant: root.capture-running ? "danger" : "primary";
+                        height: 30px;
+                        min-width: 140px;
+                        enabled: root.crop-validation-error == "";
+                        clicked => { root.toggle-capture(); }
+                    }
+                }
+            }
+        }
+
+        // Main Compact Workspace
+        VerticalLayout {
+            vertical-stretch: 1;
+            padding: 12px;
+            spacing: 10px;
+
+            if root.banner-message != "": StatusBanner {
+                message: root.banner-message;
+                tone: root.banner-tone;
+                dismissible: true;
+                dismissed => { root.banner-message = ""; }
+            }
+
+            // PAGE 0: CAPTURE (fits cleanly on 1 screen, zero scrolling needed)
+            if root.active-page == 0: HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 12px;
+
+                // Left: Compact Square Viewfinder Preview
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 260px;
+                    background: Theme.panel;
+                    border-radius: Theme.radius-panel;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    y: 5px;
+                                    border-radius: 4px;
+                                    background: root.capture-running ? Theme.success : Theme.accent;
+                                }
+                                Text {
+                                    text: root.capture-running ? "Recording" : "Crop Preview";
+                                    font-family: Theme.font-ui;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: root.crop-rect-summary;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.canvas;
+                            border-radius: Theme.radius-control;
+                            border-width: 1px;
+                            border-color: root.capture-running ? Theme.success : Theme.border;
+                            clip: true;
+
+                            if root.has-preview: Image {
+                                source: root.preview-image;
+                                width: parent.width - 12px;
+                                height: parent.height - 12px;
+                                x: 6px;
+                                y: 6px;
+                                image-fit: contain;
+                            }
+
+                            if !root.has-preview: VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                padding: 16px;
+                                Text {
+                                    text: root.capture-running
+                                        ? "Waiting for frame..."
+                                        : root.crop-size + " x " + root.crop-size + " px";
+                                    font-family: Theme.font-mono;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    color: Theme.text-primary;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Press " + (root.hotkey-text == "" ? "Start Capture" : root.hotkey-text) + " to start capturing exact " + root.crop-size + "x" + root.crop-size + " lossless PNGs.";
+                                    font-family: Theme.font-ui;
+                                    font-size: 11.5px;
+                                    color: Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: root.monitor-summary;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                            ActionButton {
+                                label: "Open Folder";
+                                height: 26px;
+                                clicked => { root.open-output-dir(); }
+                            }
+                        }
+                    }
+                }
+
+                // Right: Streamlined Capture Controls (everything visible at once)
+                Rectangle {
+                    width: 392px;
+                    background: Theme.panel;
+                    border-radius: Theme.radius-panel;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    ScrollView {
+                        Rectangle {
+                            TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.down {
+                                        root.dismiss-focus();
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                alignment: start;
+
+                                // Monitor
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FieldLabel { text: "Monitor"; width: 54px; }
+                                    SelectBox {
+                                        horizontal-stretch: 1;
+                                        model: root.monitor-list;
+                                        current-index <=> root.selected-monitor-idx;
+                                        enabled: !root.capture-running;
+                                        selected => { root.monitor-selected(self.current-index); }
+                                    }
+                                ActionButton {
+                                    label: "Reload";
+                                    height: 30px;
+                                    min-width: 60px;
+                                    enabled: !root.capture-running;
+                                    clicked => { root.refresh-monitors(); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            // Crop Size Presets
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    FieldLabel { text: "Crop Size (px)"; }
+                                    Text {
+                                        text: "Windows Graphics Capture (D3D11)";
+                                        font-family: Theme.font-mono;
+                                        font-size: 10.5px;
+                                        color: Theme.text-muted;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    PresetChip { horizontal-stretch: 1; label: "224"; selected: root.crop-size == 224; enabled: !root.capture-running; clicked => { root.select-crop-preset(224); } }
+                                    PresetChip { horizontal-stretch: 1; label: "320"; selected: root.crop-size == 320; enabled: !root.capture-running; clicked => { root.select-crop-preset(320); } }
+                                    PresetChip { horizontal-stretch: 1; label: "416"; selected: root.crop-size == 416; enabled: !root.capture-running; clicked => { root.select-crop-preset(416); } }
+                                    PresetChip { horizontal-stretch: 1; label: "512"; selected: root.crop-size == 512; enabled: !root.capture-running; clicked => { root.select-crop-preset(512); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    PresetChip { horizontal-stretch: 1; label: "640"; selected: root.crop-size == 640; enabled: !root.capture-running; clicked => { root.select-crop-preset(640); } }
+                                    PresetChip { horizontal-stretch: 1; label: "768"; selected: root.crop-size == 768; enabled: !root.capture-running; clicked => { root.select-crop-preset(768); } }
+                                    PresetChip { horizontal-stretch: 1; label: "1024"; selected: root.crop-size == 1024; enabled: !root.capture-running; clicked => { root.select-crop-preset(1024); } }
+                                    TextField {
+                                        width: 66px;
+                                        height: 28px;
+                                        text <=> root.custom-crop-text;
+                                        monospace: true;
+                                        enabled: !root.capture-running;
+                                        accepted(val) => { root.apply-custom-crop(val); }
+                                    }
+                                    ActionButton {
+                                        label: "Set";
+                                        height: 28px;
+                                        min-width: 44px;
+                                        enabled: !root.capture-running;
+                                        clicked => { root.apply-custom-crop(root.custom-crop-text); }
+                                    }
+                                }
+
+                                if root.crop-validation-error != "": StatusBanner {
+                                    message: root.crop-validation-error;
+                                    tone: "danger";
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            // Capture Rate (FPS / Interval ms)
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Capture Speed (FPS / ms)"; }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    PresetChip { horizontal-stretch: 1; label: "1"; selected: root.active-fps-preset == 1; enabled: !root.capture-running; clicked => { root.select-fps-preset(1); } }
+                                    PresetChip { horizontal-stretch: 1; label: "5"; selected: root.active-fps-preset == 5; enabled: !root.capture-running; clicked => { root.select-fps-preset(5); } }
+                                    PresetChip { horizontal-stretch: 1; label: "10"; selected: root.active-fps-preset == 10; enabled: !root.capture-running; clicked => { root.select-fps-preset(10); } }
+                                    PresetChip { horizontal-stretch: 1; label: "15"; selected: root.active-fps-preset == 15; enabled: !root.capture-running; clicked => { root.select-fps-preset(15); } }
+                                    PresetChip { horizontal-stretch: 1; label: "30"; selected: root.active-fps-preset == 30; enabled: !root.capture-running; clicked => { root.select-fps-preset(30); } }
+                                    PresetChip { horizontal-stretch: 1; label: "60"; selected: root.active-fps-preset == 60; enabled: !root.capture-running; clicked => { root.select-fps-preset(60); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FieldLabel { text: "FPS"; width: 28px; }
+                                    TextField {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        text <=> root.fps-text;
+                                        monospace: true;
+                                        enabled: !root.capture-running;
+                                        edited(val) => { root.apply-fps(val); }
+                                    }
+                                    FieldLabel { text: "ms"; width: 24px; }
+                                    TextField {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        text <=> root.interval-ms-text;
+                                        monospace: true;
+                                        enabled: !root.capture-running;
+                                        edited(val) => { root.apply-interval-ms(val); }
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border; }
+
+                            // Output Folder
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Save Folder (Lossless PNG)"; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    TextField {
+                                        horizontal-stretch: 1;
+                                        height: 28px;
+                                        text <=> root.output-dir;
+                                        monospace: true;
+                                        read-only: true;
+                                    }
+                                    ActionButton {
+                                        label: "Browse";
+                                        height: 28px;
+                                        min-width: 64px;
+                                        enabled: !root.capture-running;
+                                        clicked => { root.browse-output-dir(); }
+                                    }
+                                }
+                            }
+
+                            // Compact Toggles & Limit
+                            HorizontalLayout {
+                                spacing: 14px;
+                                ToggleSwitch {
+                                    label: "Skip Duplicates";
+                                    checked <=> root.skip-duplicates;
+                                    enabled: !root.capture-running;
+                                    toggled => { root.capture-options-changed(); }
+                                }
+                                ToggleSwitch {
+                                    label: "Mouse Cursor";
+                                    checked <=> root.include-cursor;
+                                    enabled: !root.capture-running;
+                                    toggled => { root.capture-options-changed(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FieldLabel { text: "Max Images (0=inf)"; width: 112px; }
+                                TextField {
+                                    width: 72px;
+                                    height: 28px;
+                                    text <=> root.max-saved-text;
+                                    monospace: true;
+                                    enabled: !root.capture-running;
+                                    edited => { root.capture-options-changed(); }
+                                }
+                                if !root.capture-only-mode: ToggleSwitch {
+                                    label: "Live AI Filter";
+                                    checked <=> root.ai-realtime-enabled;
+                                    enabled: root.model-path != "" && !root.capture-running;
+                                    toggled => {
+                                        if root.ai-realtime-enabled {
+                                            root.ai-enabled = true;
+                                        }
+                                        root.ai-settings-changed();
+                                    }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // PAGE 1: UNIFIED AI FILTER & DATASET CURATION (Full Edition only)
+            if root.active-page == 1 && !root.capture-only-mode: ScrollView {
+                vertical-stretch: 1;
+
+                Rectangle {
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down {
+                                root.dismiss-focus();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    // Section 1: Model & Auto-Read Clickable Classes
+                    Rectangle {
+                        background: Theme.panel;
+                        border-radius: Theme.radius-panel;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            SectionTitle {
+                                title: "1. Select ONNX Model & Target Classes";
+                                subtitle: root.hardware-probe-summary;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                TextField {
+                                    horizontal-stretch: 1;
+                                    height: 30px;
+                                    text <=> root.model-path;
+                                    monospace: true;
+                                    read-only: true;
+                                    placeholder: "Pick any YOLO / ONNX .onnx model (classes load automatically)";
+                                }
+                                ActionButton {
+                                    label: root.model-inspecting ? "Loading..." : "Select .onnx Model";
+                                    variant: root.model-path == "" ? "primary" : "secondary";
+                                    height: 30px;
+                                    enabled: !root.capture-running && !root.batch-running && !root.model-inspecting;
+                                    clicked => { root.browse-model-file(); }
+                                }
+                                ActionButton {
+                                    label: "Labels";
+                                    height: 30px;
+                                    min-width: 60px;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.browse-labels-file(); }
+                                }
+                            }
+
+                            StatusBanner {
+                                message: root.model-status-text;
+                                tone: root.model-status-tone;
+                            }
+
+                            // Auto-read clickable class chips
+                            if root.model-classes.length > 0: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: root.selected-classes-summary;
+                                        font-family: Theme.font-mono;
+                                        font-size: 11.5px;
+                                        color: Theme.text-secondary;
+                                        vertical-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        ActionButton {
+                                            label: "Any Class";
+                                            height: 24px;
+                                            enabled: !root.capture-running && !root.batch-running;
+                                            clicked => { root.clear-class-filter(); }
+                                        }
+                                        ActionButton {
+                                            label: "Select All";
+                                            height: 24px;
+                                            enabled: !root.capture-running && !root.batch-running;
+                                            clicked => { root.select-all-classes(); }
+                                        }
+                                    }
+                                }
+
+                                ScrollView {
+                                    height: 38px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        for cls in root.model-classes: PresetChip {
+                                            label: cls.id + ": " + cls.name;
+                                            selected: cls.selected;
+                                            enabled: !root.capture-running && !root.batch-running;
+                                            clicked => { root.toggle-class-filter(cls.id); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Compact Thresholds & Execution Provider row
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FieldLabel { text: "Conf"; width: 32px; }
+                                TextField { width: 58px; height: 28px; text <=> root.conf-threshold-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                FieldLabel { text: "IoU"; width: 24px; }
+                                TextField { width: 58px; height: 28px; text <=> root.iou-threshold-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                FieldLabel { text: "Min Obj"; width: 48px; }
+                                TextField { width: 44px; height: 28px; text <=> root.min-objects-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                FieldLabel { text: "Provider"; width: 52px; }
+                                SelectBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Auto", "DirectML", "CUDA", "TensorRT", "OpenVINO", "CPU"];
+                                    current-index <=> root.provider-idx;
+                                    selected => {
+                                        root.ai-settings-changed();
+                                        if root.model-path != "" { root.inspect-model(); }
+                                    }
+                                }
+                            }
+
+                            ToggleSwitch {
+                                label: "Enable Real-Time Filtering while capturing (Mode A: discard invalid frames before saving PNG)";
+                                checked <=> root.ai-realtime-enabled;
+                                enabled: root.model-path != "" && !root.capture-running;
+                                toggled => {
+                                    if root.ai-realtime-enabled { root.ai-enabled = true; }
+                                    root.ai-settings-changed();
+                                }
+                            }
+                        }
+                    }
+
+                    // Section 2: Batch Folder Filtering (Mode B)
+                    Rectangle {
+                        background: Theme.panel;
+                        border-radius: Theme.radius-panel;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            SectionTitle {
+                                title: "2. Filter Existing PNG Folder (Mode B)";
+                                subtitle: root.batch-speed + " | ETA: " + root.batch-eta;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                TextField {
+                                    horizontal-stretch: 1;
+                                    height: 30px;
+                                    text <=> root.batch-folder;
+                                    monospace: true;
+                                    read-only: true;
+                                    placeholder: "Select PNG dataset folder";
+                                }
+                                ActionButton {
+                                    label: "Browse";
+                                    height: 30px;
+                                    enabled: !root.batch-running;
+                                    clicked => { root.browse-batch-folder(); }
+                                }
+                                ActionButton {
+                                    label: "Scan";
+                                    height: 30px;
+                                    min-width: 58px;
+                                    enabled: !root.batch-running && root.batch-folder != "";
+                                    clicked => { root.scan-batch-folder(); }
+                                }
+                                ActionButton {
+                                    label: "Open";
+                                    height: 30px;
+                                    min-width: 58px;
+                                    enabled: root.batch-folder != "";
+                                    clicked => { root.open-batch-folder(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 18px;
+                                ToggleSwitch {
+                                    label: "Dry Run (preview only, do not delete files)";
+                                    checked <=> root.batch-dry-run;
+                                    enabled: !root.batch-running;
+                                    toggled => { root.batch-options-changed(); }
+                                }
+                                ToggleSwitch {
+                                    label: "Include Subfolders";
+                                    checked <=> root.batch-include-subfolders;
+                                    enabled: !root.batch-running;
+                                    toggled => { root.batch-options-changed(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    label: root.batch-dry-run ? "Start Dry Run" : "Filter & Delete Invalid PNGs";
+                                    variant: root.batch-dry-run ? "primary" : "danger";
+                                    height: 32px;
+                                    enabled: !root.batch-running && root.batch-folder != "" && root.model-path != "";
+                                    clicked => { root.request-start-batch(); }
+                                }
+                                ActionButton {
+                                    label: root.batch-paused ? "Resume" : "Pause";
+                                    height: 32px;
+                                    enabled: root.batch-running;
+                                    clicked => { root.toggle-pause-batch(); }
+                                }
+                                ActionButton {
+                                    label: "Cancel";
+                                    height: 32px;
+                                    enabled: root.batch-running;
+                                    clicked => { root.cancel-batch(); }
+                                }
+                            }
+
+                            // Progress bar + compact counts
+                            Rectangle {
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.control;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                clip: true;
+                                Rectangle {
+                                    x: 0;
+                                    y: 0;
+                                    height: parent.height;
+                                    width: parent.width * root.batch-progress;
+                                    background: root.batch-dry-run ? Theme.accent : Theme.danger;
+                                    animate width { duration: 130ms; }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                CompactStat { label: "Total:"; value: root.batch-total; }
+                                CompactStat { label: "Done:"; value: root.batch-processed; }
+                                CompactStat { label: "Valid:"; value: root.batch-valid; tone: "success"; }
+                                CompactStat { label: "Invalid:"; value: root.batch-invalid; tone: "warning"; }
+                                CompactStat { label: "Deleted:"; value: root.batch-deleted; tone: "danger"; }
+                                CompactStat { label: "Errors:"; value: root.batch-errors; tone: root.batch-errors != "0" ? "danger" : "default"; }
+                            }
+
+                            Text {
+                                text: root.batch-status-text;
+                                font-family: Theme.font-ui;
+                                font-size: 12px;
+                                color: Theme.text-secondary;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                }
+            }
+
+            // PAGE 3: COMPACT SETTINGS
+            if root.active-page == 3: ScrollView {
+                vertical-stretch: 1;
+
+                Rectangle {
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down {
+                                root.dismiss-focus();
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+
+                    // Global Hotkeys
+                    Rectangle {
+                        background: Theme.panel;
+                        border-radius: Theme.radius-panel;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            SectionTitle {
+                                title: "Global Hotkeys";
+                                subtitle: "Works while AutoCrop is in background";
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Capture ON/OFF"; width: 106px; }
+                                TextField {
+                                    width: 140px;
+                                    height: 28px;
+                                    text <=> root.hotkey-text;
+                                    monospace: true;
+                                    accepted(val) => { root.apply-hotkey(val); }
+                                }
+                                ActionButton { label: "Apply"; height: 28px; min-width: 54px; clicked => { root.apply-hotkey(root.hotkey-text); } }
+                                PresetChip { label: "F8"; selected: root.hotkey-text == "F8"; clicked => { root.hotkey-text = "F8"; root.apply-hotkey("F8"); } }
+                                PresetChip { label: "F9"; selected: root.hotkey-text == "F9"; clicked => { root.hotkey-text = "F9"; root.apply-hotkey("F9"); } }
+                                PresetChip { label: "F10"; selected: root.hotkey-text == "F10"; clicked => { root.hotkey-text = "F10"; root.apply-hotkey("F10"); } }
+                                PresetChip { label: "Ctrl+Shift+F9"; selected: root.hotkey-text == "Ctrl+Shift+F9"; clicked => { root.hotkey-text = "Ctrl+Shift+F9"; root.apply-hotkey("Ctrl+Shift+F9"); } }
+                            }
+                            Text {
+                                text: "Capture: " + root.hotkey-status;
+                                font-family: Theme.font-mono;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                    }
+
+                    // Engine, PNG & Hardware
+                    Rectangle {
+                        background: Theme.panel;
+                        border-radius: Theme.radius-panel;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+
+                            SectionTitle {
+                                title: "PNG Encoding & Hardware";
+                                subtitle: "Capture Engine: Windows Graphics Capture (Direct3D 11)";
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "PNG Encoder"; }
+                                    SelectBox {
+                                        model: ["Native PNG (fdeflate)", "Windows WIC"];
+                                        current-index <=> root.png-encoder-idx;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "Compression"; }
+                                    SelectBox {
+                                        model: ["None", "UltraFast", "Fast", "Balanced", "High"];
+                                        current-index <=> root.png-compression-idx;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "Queue Size"; }
+                                    TextField { height: 28px; text <=> root.queue-size-text; monospace: true; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "PNG Workers"; }
+                                    TextField { height: 28px; text <=> root.encoder-workers-text; monospace: true; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "Min Free Disk (MB)"; }
+                                    TextField { height: 28px; text <=> root.min-disk-mb-text; monospace: true; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    FieldLabel { text: "On Stop"; }
+                                    SelectBox {
+                                        model: ["Drain Queued", "Discard Queued"];
+                                        current-index <=> root.stop-flush-idx;
+                                        selected => { root.capture-options-changed(); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                FieldLabel { text: "GPU Adapter"; width: 88px; }
+                                SelectBox {
+                                    horizontal-stretch: 1;
+                                    model: root.gpu-list;
+                                    current-index <=> root.selected-gpu-idx;
+                                }
+                            }
+
+                            if !root.capture-only-mode: HorizontalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "ORT DLL"; width: 88px; }
+                                TextField {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    text <=> root.ort-dll-path;
+                                    monospace: true;
+                                    placeholder: "Auto-detect (System32 or app folder)";
+                                    read-only: true;
+                                }
+                                ActionButton { label: "Browse"; height: 28px; clicked => { root.browse-ort-dll(); } }
+                            }
+
+                            HorizontalLayout {
+                                alignment: end;
+                                spacing: 8px;
+                                ActionButton {
+                                    label: "Reset Defaults";
+                                    height: 30px;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.reset-settings(); }
+                                }
+                                ActionButton {
+                                    label: "Save Settings";
+                                    variant: "primary";
+                                    height: 30px;
+                                    clicked => { root.save-settings(); }
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+
+        // Compact Live Telemetry Footer Bar (28px, real numbers only)
+        Rectangle {
+            height: 28px;
+            background: Theme.rail;
+
+            Rectangle {
+                y: 0;
+                width: parent.width;
+                height: 1px;
+                background: Theme.border;
+            }
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 14px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 14px;
+                    CompactStat { label: "FPS"; value: root.stat-fps; tone: root.capture-running ? "success" : "default"; }
+                    CompactStat { label: "Saved"; value: root.stat-saved; }
+                    CompactStat { label: "Drop"; value: root.stat-dropped; tone: root.stat-dropped != "0" ? "warning" : "default"; }
+                    CompactStat { label: "Crop"; value: root.stat-crop-ms; }
+                    CompactStat { label: "PNG"; value: root.stat-png-ms; }
+                    if !root.capture-only-mode && root.stat-ai-ms != "N/A": CompactStat { label: "AI"; value: root.stat-ai-ms; }
+                }
+
+                HorizontalLayout {
+                    spacing: 14px;
+                    CompactStat { label: "CPU"; value: root.stat-cpu; }
+                    CompactStat { label: "RAM"; value: root.stat-ram; }
+                    CompactStat { label: "Free"; value: root.stat-disk-free; }
+                }
+            }
+        }
+    }
+
+    // Permanent Delete Confirmation Modal (closable with Escape)
+    if root.show-delete-confirm: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000088;
+
+        TouchArea {}
+
+        FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancel-delete-confirm();
+                    return accept;
+                }
+                reject
+            }
+        }
+
+        Rectangle {
+            width: 480px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Theme.panel;
+            border-radius: Theme.radius-panel;
+            border-width: 1px;
+            border-color: Theme.danger;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: "Confirm Permanent Image Deletion";
+                    font-family: Theme.font-ui;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.danger-text;
+                }
+
+                Text {
+                    text: root.delete-confirm-summary;
+                    font-family: Theme.font-mono;
+                    font-size: 11.5px;
+                    color: Theme.text-primary;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: "Invalid PNG images will be permanently removed from disk. Valid images and any files with decode or inference errors will never be deleted.";
+                    font-family: Theme.font-ui;
+                    font-size: 12px;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    ActionButton {
+                        label: "Cancel (Esc)";
+                        height: 32px;
+                        clicked => { root.cancel-delete-confirm(); }
+                    }
+                    ActionButton {
+                        label: "Confirm Permanent Delete";
+                        variant: "danger";
+                        height: 32px;
+                        clicked => { root.confirm-permanent-delete(); }
+                    }
+                }
+            }
+        }
+    }
+}
