@@ -22,7 +22,7 @@ use crate::inference::runtime::InferenceEngine;
 use crate::pipeline::{CapturePipeline, LivePreviewStream, PipelineNotice, PreviewSnapshot};
 use crate::telemetry::{PipelineMetrics, SystemTelemetry};
 use crate::ui::file_dialog::{pick_file, pick_folder};
-use crate::ui::{ClassChipItem, MainWindow, Theme, build_preview_image};
+use crate::ui::{MainWindow, Theme, build_preview_image};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -36,7 +36,6 @@ struct AppState {
     config_path: PathBuf,
     monitors: Vec<MonitorInfo>,
     gpus: Vec<GpuAdapterInfo>,
-    loaded_labels: Vec<String>,
     pipeline: Option<CapturePipeline>,
     idle_preview: Option<LivePreviewStream>,
     metrics: Arc<PipelineMetrics>,
@@ -50,6 +49,7 @@ struct AppState {
 pub fn run_desktop_app(mode: AppMode) -> crate::error::Result<()> {
     let config_path = AppConfig::default_config_path();
     let mut config = AppConfig::load_from_path(&config_path).unwrap_or_default();
+    config.ai.allowed_classes.clear();
     if config.batch.folder_path.is_none() {
         config.batch.folder_path = Some(config.capture.output_dir.clone());
     }
@@ -66,7 +66,6 @@ pub fn run_desktop_app(mode: AppMode) -> crate::error::Result<()> {
         config_path,
         monitors,
         gpus,
-        loaded_labels: Vec::new(),
         pipeline: None,
         idle_preview: None,
         metrics,
@@ -364,7 +363,7 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
         });
     }
 
-    // AI Filter callbacks: selecting a model automatically inspects it & loads clickable classes!
+    // AI Filter callbacks: selecting a model automatically inspects and warms it up.
     {
         let weak = window.as_weak();
         let st = Rc::clone(state);
@@ -381,10 +380,8 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         s.config.ai.model_path = Some(path.clone());
                         s.config.ai.enabled = true;
                         s.config.ai.allowed_classes.clear();
-                        s.loaded_labels.clear();
                         win.set_ai_enabled(true);
                         win.set_model_path(SharedString::from(path.display().to_string()));
-                        sync_class_chips_to_ui(&win, &s);
                         let _ = s.config.save_to_path(&s.config_path);
                     }
                     trigger_model_inspect(&win, &st);
@@ -396,41 +393,11 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let weak = window.as_weak();
         let st = Rc::clone(state);
-        window.on_browse_labels_file(move || {
-            if let Some(win) = weak.upgrade() {
-                let picked = pick_file(
-                    "Select Class Labels File",
-                    "Labels File (*.txt;*.json;*.yaml;*.yml)",
-                    "*.txt;*.json;*.yaml;*.yml",
-                );
-                if let Some(path) = picked {
-                    let mut s = st.borrow_mut();
-                    s.config.ai.labels_path = Some(path.clone());
-                    win.set_labels_path(SharedString::from(path.display().to_string()));
-                    if let Ok(labels) = crate::inference::model::load_labels_file(&path) {
-                        s.loaded_labels = labels;
-                        sync_class_chips_to_ui(&win, &s);
-                    }
-                    let _ = s.config.save_to_path(&s.config_path);
-                }
-            }
-        });
-    }
-
-    {
-        let weak = window.as_weak();
-        let st = Rc::clone(state);
-        window.on_toggle_class_filter(move |class_id| {
+        window.on_select_max_negative_preset(move |pct| {
             if let Some(win) = weak.upgrade() {
                 let mut s = st.borrow_mut();
-                let cid = class_id.max(0) as usize;
-                if let Some(pos) = s.config.ai.allowed_classes.iter().position(|&c| c == cid) {
-                    s.config.ai.allowed_classes.remove(pos);
-                } else {
-                    s.config.ai.allowed_classes.push(cid);
-                    s.config.ai.allowed_classes.sort_unstable();
-                }
-                sync_class_chips_to_ui(&win, &s);
+                s.config.ai.max_negative_percent = (pct.clamp(0, 100)) as f32;
+                sync_negative_retention_to_ui(&win, &s);
                 let _ = s.config.save_to_path(&s.config_path);
             }
         });
@@ -439,24 +406,18 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
     {
         let weak = window.as_weak();
         let st = Rc::clone(state);
-        window.on_select_all_classes(move || {
-            if let Some(win) = weak.upgrade() {
+        window.on_apply_max_negative_pct(move |raw| {
+            if let Some(win) = weak.upgrade()
+                && let Ok(val) = raw.trim().parse::<f32>()
+                && val.is_finite()
+            {
                 let mut s = st.borrow_mut();
-                s.config.ai.allowed_classes = (0..s.loaded_labels.len()).collect();
-                sync_class_chips_to_ui(&win, &s);
-                let _ = s.config.save_to_path(&s.config_path);
-            }
-        });
-    }
-
-    {
-        let weak = window.as_weak();
-        let st = Rc::clone(state);
-        window.on_clear_class_filter(move || {
-            if let Some(win) = weak.upgrade() {
-                let mut s = st.borrow_mut();
-                s.config.ai.allowed_classes.clear();
-                sync_class_chips_to_ui(&win, &s);
+                let clamped = val.clamp(0.0, 100.0);
+                s.config.ai.max_negative_percent = clamped;
+                win.set_active_negative_preset(match_negative_preset(clamped));
+                win.set_max_negative_hint(SharedString::from(format_negative_retention_hint(
+                    clamped,
+                )));
                 let _ = s.config.save_to_path(&s.config_path);
             }
         });
@@ -598,12 +559,18 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         .scan_only(&folder, s.config.batch.include_subfolders)
                         .map(|(c, _)| c)
                         .unwrap_or(0);
-                    let classes_str = format_selected_classes_summary(
-                        &s.loaded_labels,
-                        &s.config.ai.allowed_classes,
-                    );
+                    let neg_str = if s.config.ai.max_negative_percent <= 0.0 {
+                        "0% (delete all negative images)".to_string()
+                    } else if s.config.ai.max_negative_percent >= 100.0 {
+                        "100% (keep all negative images)".to_string()
+                    } else {
+                        format!(
+                            "<= {}% of kept dataset",
+                            format_compact_num(s.config.ai.max_negative_percent as f64)
+                        )
+                    };
                     let summary = format!(
-                        "Folder: {}\nPNG Files: {}\nInclude Subfolders: {}\nModel: {}\nRules: Conf >= {:.2}, IoU <= {:.2}, Min Objects >= {}\n{}",
+                        "Folder: {}\nPNG Files: {}\nInclude Subfolders: {}\nModel: {}\nRules: Conf >= {:.2}, IoU <= {:.2}, Min Objects >= {}\nMax Negative Retention: {}",
                         folder.display(),
                         scan_count,
                         if s.config.batch.include_subfolders {
@@ -621,7 +588,7 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
                         s.config.ai.confidence_threshold,
                         s.config.ai.iou_threshold,
                         s.config.ai.min_object_count,
-                        classes_str
+                        neg_str
                     );
                     win.set_delete_confirm_summary(SharedString::from(summary));
                     win.set_show_delete_confirm(true);
@@ -741,7 +708,6 @@ fn wire_callbacks(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
                 let mut s = st.borrow_mut();
                 s.config = AppConfig::default();
                 s.config.batch.folder_path = Some(s.config.capture.output_dir.clone());
-                s.loaded_labels.clear();
                 let _ = s.config.save_to_path(&s.config_path);
                 sync_state_to_ui(&win, &s);
                 restart_idle_preview(&mut s);
@@ -762,28 +728,22 @@ fn trigger_model_inspect(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
 
     window.set_model_inspecting(true);
     window.set_model_status_text(SharedString::from(
-        "Loading ONNX model, reading embedded classes, and running GPU warm-up...",
+        "Loading ONNX model and running GPU warm-up...",
     ));
     window.set_model_status_tone(SharedString::from("info"));
 
     let weak_cb = window.as_weak();
     let metrics = Arc::clone(&state.borrow().metrics);
-    let state_weak = Rc::downgrade(state);
 
-    // Inspect on a worker thread, then hop back to the UI thread via invoke_from_event_loop.
-    // `Rc<RefCell<AppState>>` is !Send, so we pass a lightweight channel that tick_ui_updates drains OR
-    // update UI directly and pass labels back through a shared Mutex.
-    let _ = state_weak;
-    let pending_labels = Arc::new(Mutex::new(None::<(Vec<String>, u32, u32)>));
-    let worker_labels = Arc::clone(&pending_labels);
+    let pending_dims = Arc::new(Mutex::new(None::<(u32, u32)>));
+    let worker_dims = Arc::clone(&pending_dims);
 
     std::thread::Builder::new()
         .name("autocrop-model-inspect".to_string())
         .spawn(move || {
             let res = InferenceEngine::load(&ai_cfg).map(|e| e.info().clone());
             if let Ok(ref info) = res {
-                *worker_labels.lock() =
-                    Some((info.labels.clone(), info.input_width, info.input_height));
+                *worker_dims.lock() = Some((info.input_width, info.input_height));
             }
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = weak_cb.upgrade() {
@@ -803,23 +763,6 @@ fn trigger_model_inspect(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
                                 info.summary_line()
                             )));
                             w.set_model_status_tone(SharedString::from("success"));
-                            let chips: Vec<ClassChipItem> = info
-                                .labels
-                                .iter()
-                                .enumerate()
-                                .map(|(id, name)| ClassChipItem {
-                                    id: id as i32,
-                                    name: SharedString::from(name.as_str()),
-                                    selected: ai_cfg.allowed_classes.contains(&id),
-                                })
-                                .collect();
-                            w.set_model_classes(ModelRc::new(VecModel::from(chips)));
-                            w.set_selected_classes_summary(SharedString::from(
-                                format_selected_classes_summary(
-                                    &info.labels,
-                                    &ai_cfg.allowed_classes,
-                                ),
-                            ));
                         }
                         Err(err) => {
                             w.set_model_status_text(SharedString::from(format!(
@@ -833,7 +776,6 @@ fn trigger_model_inspect(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
         })
         .ok();
 
-    // Sync loaded labels into AppState on next UI tick once worker completes.
     let st_sync = Rc::clone(state);
     let weak_sync = window.as_weak();
     let timer = Timer::default();
@@ -841,17 +783,10 @@ fn trigger_model_inspect(window: &MainWindow, state: &Rc<RefCell<AppState>>) {
     let timer_handle = Rc::clone(&timer_rc);
     if let Some(t) = timer_rc.borrow().as_ref() {
         t.start(TimerMode::Repeated, Duration::from_millis(80), move || {
-            if let Some((labels, w_px, h_px)) = pending_labels.lock().take() {
+            if let Some((w_px, h_px)) = pending_dims.lock().take() {
                 let mut s = st_sync.borrow_mut();
-                s.loaded_labels = labels;
                 s.config.ai.input_width = w_px;
                 s.config.ai.input_height = h_px;
-                // Prune any saved class IDs that exceed this model's class range.
-                let max_len = s.loaded_labels.len();
-                s.config.ai.allowed_classes.retain(|&id| id < max_len);
-                if let Some(win) = weak_sync.upgrade() {
-                    sync_class_chips_to_ui(&win, &s);
-                }
                 let _ = s.config.save_to_path(&s.config_path);
                 if let Some(t_inner) = timer_handle.borrow_mut().take() {
                     t_inner.stop();
@@ -1168,49 +1103,33 @@ fn update_crop_validation_and_overlay(window: &MainWindow, state: &AppState) {
     }
 }
 
-fn sync_class_chips_to_ui(window: &MainWindow, state: &AppState) {
-    let chips: Vec<ClassChipItem> = state
-        .loaded_labels
-        .iter()
-        .enumerate()
-        .map(|(id, name)| ClassChipItem {
-            id: id as i32,
-            name: SharedString::from(name.as_str()),
-            selected: state.config.ai.allowed_classes.contains(&id),
-        })
-        .collect();
-    window.set_model_classes(ModelRc::new(VecModel::from(chips)));
-    window.set_selected_classes_summary(SharedString::from(format_selected_classes_summary(
-        &state.loaded_labels,
-        &state.config.ai.allowed_classes,
-    )));
+fn sync_negative_retention_to_ui(window: &MainWindow, state: &AppState) {
+    let pct = state.config.ai.max_negative_percent.clamp(0.0, 100.0);
+    window.set_max_negative_pct_text(SharedString::from(format_compact_num(pct as f64)));
+    window.set_active_negative_preset(match_negative_preset(pct));
+    window.set_max_negative_hint(SharedString::from(format_negative_retention_hint(pct)));
 }
 
-fn format_selected_classes_summary(labels: &[String], allowed: &[usize]) -> String {
-    if labels.is_empty() {
-        return "Load an .onnx model to automatically read its classes.".to_string();
+fn format_negative_retention_hint(pct: f32) -> String {
+    if pct <= 0.0 {
+        "Discard or delete all negative images".to_string()
+    } else if pct >= 100.0 {
+        "Keep all negative images".to_string()
+    } else {
+        format!(
+            "Keep <= {}% negative images in dataset",
+            format_compact_num(pct as f64)
+        )
     }
-    if allowed.is_empty() {
-        return format!(
-            "Active Filter: Any of {} model classes (click chips to restrict)",
-            labels.len()
-        );
+}
+
+fn match_negative_preset(pct: f32) -> i32 {
+    for p in [0, 5, 10, 20] {
+        if (pct - p as f32).abs() < 0.05 {
+            return p;
+        }
     }
-    let names: Vec<String> = allowed
-        .iter()
-        .map(|&id| {
-            labels
-                .get(id)
-                .map(|n| format!("{id}:{n}"))
-                .unwrap_or_else(|| format!("{id}:class_{id}"))
-        })
-        .collect();
-    format!(
-        "Active Filter ({}/{}): {}",
-        allowed.len(),
-        labels.len(),
-        names.join(", ")
-    )
+    -1
 }
 
 fn sync_state_to_ui(window: &MainWindow, state: &AppState) {
@@ -1253,15 +1172,6 @@ fn sync_state_to_ui(window: &MainWindow, state: &AppState) {
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
     ));
-    window.set_labels_path(SharedString::from(
-        state
-            .config
-            .ai
-            .labels_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
-    ));
     window.set_model_arch_idx(arch_to_idx(state.config.ai.architecture));
     window.set_model_input_w_text(SharedString::from(state.config.ai.input_width.to_string()));
     window.set_model_input_h_text(SharedString::from(state.config.ai.input_height.to_string()));
@@ -1280,7 +1190,7 @@ fn sync_state_to_ui(window: &MainWindow, state: &AppState) {
     window.set_min_objects_text(SharedString::from(
         state.config.ai.min_object_count.to_string(),
     ));
-    sync_class_chips_to_ui(window, state);
+    sync_negative_retention_to_ui(window, state);
     window.set_provider_idx(provider_to_idx(state.config.ai.provider));
     window.set_batch_size_text(SharedString::from(state.config.ai.batch_size.to_string()));
 
@@ -1434,6 +1344,7 @@ fn sync_batch_to_ui(window: &MainWindow, snap: &crate::filtering::batch::BatchPr
     window.set_batch_total(SharedString::from(snap.total_images.to_string()));
     window.set_batch_processed(SharedString::from(snap.processed_images.to_string()));
     window.set_batch_valid(SharedString::from(snap.valid_images.to_string()));
+    window.set_batch_neg_kept(SharedString::from(snap.kept_negative_images.to_string()));
     window.set_batch_invalid(SharedString::from(snap.invalid_images.to_string()));
     window.set_batch_deleted(SharedString::from(snap.deleted_images.to_string()));
     window.set_batch_errors(SharedString::from(snap.processing_errors.to_string()));
@@ -1479,6 +1390,11 @@ fn pull_ai_config_from_ui(window: &MainWindow, state: &mut AppState) {
     }
     if let Ok(m) = window.get_min_objects_text().trim().parse::<usize>() {
         state.config.ai.min_object_count = m.max(1);
+    }
+    if let Ok(neg) = window.get_max_negative_pct_text().trim().parse::<f32>()
+        && neg.is_finite()
+    {
+        state.config.ai.max_negative_percent = neg.clamp(0.0, 100.0);
     }
     if let Ok(b) = window.get_batch_size_text().trim().parse::<usize>() {
         state.config.ai.batch_size = b.clamp(1, 64);

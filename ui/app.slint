@@ -13,12 +13,6 @@ import {
 
 export { Theme }
 
-export struct ClassChipItem {
-    id: int,
-    name: string,
-    selected: bool,
-}
-
 component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -163,7 +157,6 @@ export component MainWindow inherits Window {
     in-out property <bool> ai-enabled: false;
     in-out property <bool> ai-realtime-enabled: false;
     in-out property <string> model-path: "";
-    in-out property <string> labels-path: "";
     in-out property <int> model-arch-idx: 0;
     in-out property <string> model-input-w-text: "640";
     in-out property <string> model-input-h-text: "640";
@@ -171,12 +164,13 @@ export component MainWindow inherits Window {
     in-out property <string> conf-threshold-text: "0.50";
     in-out property <string> iou-threshold-text: "0.45";
     in-out property <string> min-objects-text: "1";
-    in-out property <[ClassChipItem]> model-classes: [];
-    in-out property <string> selected-classes-summary: "Select an .onnx model to automatically read its classes.";
+    in-out property <string> max-negative-pct-text: "0";
+    in-out property <int> active-negative-preset: 0;
+    in-out property <string> max-negative-hint: "Discard or delete all negative images";
     in-out property <int> provider-idx: 0;
     in-out property <string> batch-size-text: "8";
     in-out property <bool> model-inspecting: false;
-    in-out property <string> model-status-text: "No ONNX model selected yet. Click Select .onnx Model to load classes automatically.";
+    in-out property <string> model-status-text: "No ONNX model selected yet. Click Select .onnx Model to load.";
     in-out property <string> model-status-tone: "info";
     in-out property <string> hardware-probe-summary: "";
 
@@ -189,6 +183,7 @@ export component MainWindow inherits Window {
     in-out property <string> batch-total: "0";
     in-out property <string> batch-processed: "0";
     in-out property <string> batch-valid: "0";
+    in-out property <string> batch-neg-kept: "0";
     in-out property <string> batch-invalid: "0";
     in-out property <string> batch-deleted: "0";
     in-out property <string> batch-errors: "0";
@@ -228,11 +223,9 @@ export component MainWindow inherits Window {
     callback capture-options-changed();
 
     callback browse-model-file();
-    callback browse-labels-file();
     callback inspect-model();
-    callback toggle-class-filter(int);
-    callback select-all-classes();
-    callback clear-class-filter();
+    callback select-max-negative-preset(int);
+    callback apply-max-negative-pct(string);
     callback ai-settings-changed();
 
     callback browse-batch-folder();
@@ -734,7 +727,7 @@ export component MainWindow inherits Window {
                             spacing: 8px;
 
                             SectionTitle {
-                                title: "1. Select ONNX Model & Target Classes";
+                                title: "1. Select ONNX Model & Filter Settings";
                                 subtitle: root.hardware-probe-summary;
                             }
 
@@ -746,7 +739,7 @@ export component MainWindow inherits Window {
                                     text <=> root.model-path;
                                     monospace: true;
                                     read-only: true;
-                                    placeholder: "Pick any YOLO / ONNX .onnx model (classes load automatically)";
+                                    placeholder: "Pick any YOLO / ONNX .onnx model";
                                 }
                                 ActionButton {
                                     label: root.model-inspecting ? "Loading..." : "Select .onnx Model";
@@ -755,13 +748,6 @@ export component MainWindow inherits Window {
                                     enabled: !root.capture-running && !root.batch-running && !root.model-inspecting;
                                     clicked => { root.browse-model-file(); }
                                 }
-                                ActionButton {
-                                    label: "Labels";
-                                    height: 30px;
-                                    min-width: 60px;
-                                    enabled: !root.capture-running && !root.batch-running;
-                                    clicked => { root.browse-labels-file(); }
-                                }
                             }
 
                             StatusBanner {
@@ -769,68 +755,76 @@ export component MainWindow inherits Window {
                                 tone: root.model-status-tone;
                             }
 
-                            // Auto-read clickable class chips
-                            if root.model-classes.length > 0: VerticalLayout {
-                                spacing: 6px;
-                                HorizontalLayout {
-                                    alignment: space-between;
-                                    Text {
-                                        text: root.selected-classes-summary;
-                                        font-family: Theme.font-mono;
-                                        font-size: 11.5px;
-                                        color: Theme.text-secondary;
-                                        vertical-alignment: center;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        ActionButton {
-                                            label: "Any Class";
-                                            height: 24px;
-                                            enabled: !root.capture-running && !root.batch-running;
-                                            clicked => { root.clear-class-filter(); }
-                                        }
-                                        ActionButton {
-                                            label: "Select All";
-                                            height: 24px;
-                                            enabled: !root.capture-running && !root.batch-running;
-                                            clicked => { root.select-all-classes(); }
-                                        }
-                                    }
-                                }
-
-                                ScrollView {
-                                    height: 38px;
-                                    HorizontalLayout {
-                                        spacing: 6px;
-                                        alignment: start;
-                                        for cls in root.model-classes: PresetChip {
-                                            label: cls.id + ": " + cls.name;
-                                            selected: cls.selected;
-                                            enabled: !root.capture-running && !root.batch-running;
-                                            clicked => { root.toggle-class-filter(cls.id); }
-                                        }
-                                    }
-                                }
-                            }
-
                             // Compact Thresholds & Execution Provider row
                             HorizontalLayout {
                                 spacing: 8px;
                                 FieldLabel { text: "Conf"; width: 32px; }
-                                TextField { width: 58px; height: 28px; text <=> root.conf-threshold-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                TextField { width: 58px; height: 28px; text <=> root.conf-threshold-text; monospace: true; enabled: !root.capture-running && !root.batch-running; edited => { root.ai-settings-changed(); } }
                                 FieldLabel { text: "IoU"; width: 24px; }
-                                TextField { width: 58px; height: 28px; text <=> root.iou-threshold-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                TextField { width: 58px; height: 28px; text <=> root.iou-threshold-text; monospace: true; enabled: !root.capture-running && !root.batch-running; edited => { root.ai-settings-changed(); } }
                                 FieldLabel { text: "Min Obj"; width: 48px; }
-                                TextField { width: 44px; height: 28px; text <=> root.min-objects-text; monospace: true; edited => { root.ai-settings-changed(); } }
+                                TextField { width: 44px; height: 28px; text <=> root.min-objects-text; monospace: true; enabled: !root.capture-running && !root.batch-running; edited => { root.ai-settings-changed(); } }
                                 FieldLabel { text: "Provider"; width: 52px; }
                                 SelectBox {
                                     horizontal-stretch: 1;
                                     model: ["Auto", "DirectML", "CUDA", "TensorRT", "OpenVINO", "CPU"];
                                     current-index <=> root.provider-idx;
+                                    enabled: !root.capture-running && !root.batch-running;
                                     selected => {
                                         root.ai-settings-changed();
                                         if root.model-path != "" { root.inspect-model(); }
                                     }
+                                }
+                            }
+
+                            // Negative image retention cap (0-100% of kept dataset)
+                            HorizontalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Max Negative %"; width: 96px; }
+                                PresetChip {
+                                    label: "0%";
+                                    min-width: 40px;
+                                    selected: root.active-negative-preset == 0;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.select-max-negative-preset(0); }
+                                }
+                                PresetChip {
+                                    label: "5%";
+                                    min-width: 40px;
+                                    selected: root.active-negative-preset == 5;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.select-max-negative-preset(5); }
+                                }
+                                PresetChip {
+                                    label: "10%";
+                                    min-width: 44px;
+                                    selected: root.active-negative-preset == 10;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.select-max-negative-preset(10); }
+                                }
+                                PresetChip {
+                                    label: "20%";
+                                    min-width: 44px;
+                                    selected: root.active-negative-preset == 20;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    clicked => { root.select-max-negative-preset(20); }
+                                }
+                                TextField {
+                                    width: 54px;
+                                    height: 28px;
+                                    text <=> root.max-negative-pct-text;
+                                    monospace: true;
+                                    enabled: !root.capture-running && !root.batch-running;
+                                    edited(val) => { root.apply-max-negative-pct(val); }
+                                }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: root.max-negative-hint;
+                                    font-family: Theme.font-ui;
+                                    font-size: 11px;
+                                    color: Theme.text-muted;
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
 
@@ -952,10 +946,11 @@ export component MainWindow inherits Window {
                             }
 
                             HorizontalLayout {
-                                spacing: 14px;
+                                spacing: 12px;
                                 CompactStat { label: "Total:"; value: root.batch-total; }
                                 CompactStat { label: "Done:"; value: root.batch-processed; }
                                 CompactStat { label: "Valid:"; value: root.batch-valid; tone: "success"; }
+                                CompactStat { label: "Neg Kept:"; value: root.batch-neg-kept; }
                                 CompactStat { label: "Invalid:"; value: root.batch-invalid; tone: "warning"; }
                                 CompactStat { label: "Deleted:"; value: root.batch-deleted; tone: "danger"; }
                                 CompactStat { label: "Errors:"; value: root.batch-errors; tone: root.batch-errors != "0" ? "danger" : "default"; }

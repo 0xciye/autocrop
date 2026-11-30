@@ -16,8 +16,11 @@ use autocrop::config::{
 };
 use autocrop::error::AppError;
 use autocrop::filtering::batch::{BatchFilterRequest, BatchRunState, run_batch_filtering_blocking};
-use autocrop::filtering::realtime::RealtimeFilter;
-use autocrop::filtering::validation::{ValidationRule, ValidationState, validate_detections};
+use autocrop::filtering::realtime::{RealtimeFilter, RealtimeRetention};
+use autocrop::filtering::validation::{
+    ValidationRule, ValidationState, max_negatives_to_keep, select_uniform_keep_mask,
+    should_keep_negative_realtime, validate_detections,
+};
 use autocrop::graphics::crop::CenterCropRect;
 use autocrop::graphics::device::D3D11GpuContext;
 use autocrop::graphics::texture::{FrameBufferPool, GpuCenterCropper};
@@ -879,4 +882,132 @@ fn live_preview_stream_captures_real_monitor_frame() {
         got_frame,
         "LivePreviewStream should deliver at least one live cropped frame within 1.5s"
     );
+}
+
+#[test]
+fn negative_retention_percentage_cap() {
+    // 1. Pure math helpers for negative retention percentage.
+    assert_eq!(max_negatives_to_keep(90, 500, 0.0), 0);
+    assert_eq!(max_negatives_to_keep(90, 500, 10.0), 10);
+    assert_eq!(max_negatives_to_keep(8, 50, 20.0), 2);
+    assert_eq!(max_negatives_to_keep(8, 50, 10.0), 0);
+    assert_eq!(max_negatives_to_keep(0, 50, 10.0), 0);
+    assert_eq!(max_negatives_to_keep(0, 50, 100.0), 50);
+    assert_eq!(max_negatives_to_keep(100, 4, 50.0), 4);
+
+    assert!(!should_keep_negative_realtime(10, 0, 0.0));
+    assert!(should_keep_negative_realtime(9, 0, 10.0));
+    assert!(!should_keep_negative_realtime(8, 0, 10.0));
+    assert!(should_keep_negative_realtime(0, 0, 100.0));
+
+    let mask = select_uniform_keep_mask(12, 2);
+    assert_eq!(mask.iter().filter(|&&b| b).count(), 2);
+
+    // 2. Real-time streaming retention caps negative frames at <= 20%.
+    let dir = TempDir::new().expect("tempdir");
+    let model_path = dir.path().join("neg_cap.onnx");
+    fs::write(&model_path, build_synthetic_detector_onnx(64, 64)).expect("write onnx");
+
+    let mut ai_cfg = AiFilterConfig {
+        enabled: true,
+        realtime_enabled: true,
+        model_path: Some(model_path),
+        input_width: 64,
+        input_height: 64,
+        confidence_threshold: 0.50,
+        iou_threshold: 0.45,
+        min_object_count: 1,
+        allowed_classes: vec![],
+        max_negative_percent: 20.0,
+        provider: ExecutionProviderChoice::Cpu,
+        batch_size: 4,
+        ..AiFilterConfig::default()
+    };
+
+    let mut rt = RealtimeFilter::from_config(&ai_cfg).expect("realtime filter");
+    let red_rgb = solid_rgb(64, 64, 240, 10, 10);
+    let dark_rgb = solid_rgb(64, 64, 10, 10, 10);
+
+    // Negative before any positive is discarded because 1/1 = 100% > 20%.
+    let (s0, _) = rt.evaluate_frame(&dark_rgb, 64, 64);
+    assert_eq!(rt.decide_retention(&s0), RealtimeRetention::DiscardNegative);
+
+    // 4 positives -> 1 negative allowed (1/5 = 20%), next negative discarded (2/6 = 33%).
+    for _ in 0..4 {
+        let (s, _) = rt.evaluate_frame(&red_rgb, 64, 64);
+        assert_eq!(rt.decide_retention(&s), RealtimeRetention::SavePositive);
+    }
+    let (s_neg1, _) = rt.evaluate_frame(&dark_rgb, 64, 64);
+    assert_eq!(
+        rt.decide_retention(&s_neg1),
+        RealtimeRetention::SaveNegativeQuota
+    );
+    let (s_neg2, _) = rt.evaluate_frame(&dark_rgb, 64, 64);
+    assert_eq!(
+        rt.decide_retention(&s_neg2),
+        RealtimeRetention::DiscardNegative
+    );
+    assert_eq!(rt.kept_counts(), (4, 1));
+
+    // 3. Batch mode with 20% negative cap: 12 negatives sorted BEFORE 8 positives ->
+    // keeps all 8 positives + 2 uniformly sampled negatives (2/10 = 20%), deletes 10 negatives.
+    let ds = dir.path().join("batch_neg_cap");
+    fs::create_dir_all(&ds).expect("mkdir");
+    let mut neg_paths = Vec::new();
+    for i in 0..12 {
+        let p = ds.join(format!("00_neg_{i:02}.png"));
+        write_solid_png(&p, 64, 5, 5, 5);
+        neg_paths.push(p);
+    }
+    let mut pos_paths = Vec::new();
+    for i in 0..8 {
+        let p = ds.join(format!("01_pos_{i:02}.png"));
+        write_solid_png(&p, 64, 245, 5, 5);
+        pos_paths.push(p);
+    }
+
+    let dry = run_batch_filtering_blocking(BatchFilterRequest {
+        folder: ds.clone(),
+        include_subfolders: false,
+        dry_run: true,
+        decode_workers: 2,
+        ai_config: ai_cfg.clone(),
+        log_dir: dir.path().join("logs_dry"),
+    })
+    .expect("dry run with negative cap");
+    assert_eq!(dry.state, BatchRunState::Completed);
+    assert_eq!(dry.valid_images, 8);
+    assert_eq!(dry.invalid_images, 12);
+    assert_eq!(dry.kept_negative_images, 2);
+    assert_eq!(dry.deleted_images, 0);
+    assert!(neg_paths.iter().all(|p| p.exists()));
+
+    let del = run_batch_filtering_blocking(BatchFilterRequest {
+        folder: ds.clone(),
+        include_subfolders: false,
+        dry_run: false,
+        decode_workers: 2,
+        ai_config: ai_cfg.clone(),
+        log_dir: dir.path().join("logs_del"),
+    })
+    .expect("delete run with negative cap");
+    assert_eq!(del.state, BatchRunState::Completed);
+    assert_eq!(del.valid_images, 8);
+    assert_eq!(del.invalid_images, 12);
+    assert_eq!(del.kept_negative_images, 2);
+    assert_eq!(del.deleted_images, 10);
+    assert!(pos_paths.iter().all(|p| p.exists()));
+    let remaining_negs = neg_paths.iter().filter(|p| p.exists()).count();
+    assert_eq!(remaining_negs, 2);
+
+    // 4. Config TOML persistence round-trip for the negative cap.
+    ai_cfg.max_negative_percent = 12.5;
+    let full_cfg = AppConfig {
+        ai: ai_cfg,
+        ..AppConfig::default()
+    };
+    let cfg_path = dir.path().join("roundtrip.toml");
+    full_cfg.save_to_path(&cfg_path).expect("save config");
+    let loaded = AppConfig::load_from_path(&cfg_path).expect("load config");
+    assert!((loaded.ai.max_negative_percent - 12.5).abs() < 1e-4);
 }

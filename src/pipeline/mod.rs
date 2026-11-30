@@ -11,7 +11,7 @@ use crate::capture::monitor::MonitorInfo;
 use crate::capture::{CaptureFrame, CaptureOptions, CaptureSessionHandle, CaptureStatusEvent};
 use crate::config::{AppConfig, PngCompressionLevel, PngEncoderBackend, StopFlushPolicy};
 use crate::error::{AppError, Result};
-use crate::filtering::realtime::RealtimeFilter;
+use crate::filtering::realtime::{RealtimeFilter, RealtimeRetention};
 use crate::filtering::validation::ValidationState;
 use crate::graphics::crop::CenterCropRect;
 use crate::graphics::texture::{FrameBufferPool, PooledFrameBuffer};
@@ -202,25 +202,36 @@ impl CapturePipeline {
                             frame.height,
                         );
                         s1_metrics.record_inference_latency(infer_dur);
-                        match outcome {
-                            ValidationState::Valid {
-                                matched_detections, ..
-                            } => {
+                        let retention = filter.decide_retention(&outcome);
+                        match (outcome, retention) {
+                            (
+                                ValidationState::Valid {
+                                    matched_detections, ..
+                                },
+                                RealtimeRetention::SavePositive,
+                            ) => {
                                 frame_dets = matched_detections;
                             }
-                            ValidationState::Invalid { .. } => {
+                            (
+                                ValidationState::Invalid { .. },
+                                RealtimeRetention::SaveNegativeQuota,
+                            ) => {
+                                should_save = true;
+                            }
+                            (ValidationState::Invalid { .. }, _) => {
                                 s1_metrics
                                     .filtered_out_images
                                     .fetch_add(1, Ordering::Relaxed);
                                 should_save = false;
                             }
-                            ValidationState::ProcessingError { error } => {
+                            (ValidationState::ProcessingError { error }, _) => {
                                 s1_metrics.processing_errors.fetch_add(1, Ordering::Relaxed);
                                 let _ = s1_notice.try_send(PipelineNotice::Warning(format!(
                                     "Real-time inference error (frame skipped): {error}"
                                 )));
                                 should_save = false;
                             }
+                            _ => {}
                         }
                     }
 

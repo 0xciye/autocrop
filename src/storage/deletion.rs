@@ -241,13 +241,41 @@ impl DeletionAuditLog {
         matched_objects: usize,
         total_detections: usize,
     ) -> Result<()> {
+        let action = if dry_run {
+            "dry_run_would_delete"
+        } else {
+            "permanently_deleted"
+        };
+        self.write_entry(action, file_path, reason, matched_objects, total_detections)
+    }
+
+    pub fn record_kept_negative(
+        &mut self,
+        dry_run: bool,
+        file_path: &Path,
+        reason: &str,
+        matched_objects: usize,
+        total_detections: usize,
+    ) -> Result<()> {
+        let action = if dry_run {
+            "dry_run_would_keep_negative"
+        } else {
+            "kept_negative_quota"
+        };
+        self.write_entry(action, file_path, reason, matched_objects, total_detections)
+    }
+
+    fn write_entry(
+        &mut self,
+        action: &str,
+        file_path: &Path,
+        reason: &str,
+        matched_objects: usize,
+        total_detections: usize,
+    ) -> Result<()> {
         let entry = DeletionLogEntry {
             timestamp: Local::now().to_rfc3339(),
-            action: if dry_run {
-                "dry_run_would_delete".to_string()
-            } else {
-                "permanently_deleted".to_string()
-            },
+            action: action.to_string(),
             path: file_path.display().to_string(),
             reason: reason.to_string(),
             matched_objects,

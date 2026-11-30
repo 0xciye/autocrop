@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -174,6 +174,7 @@ pub struct AiFilterConfig {
     pub iou_threshold: f32,
     pub min_object_count: usize,
     pub allowed_classes: Vec<usize>,
+    pub max_negative_percent: f32,
     pub provider: ExecutionProviderChoice,
     pub gpu_device_id: i32,
     pub batch_size: usize,
@@ -197,6 +198,7 @@ impl Default for AiFilterConfig {
             iou_threshold: 0.45,
             min_object_count: 1,
             allowed_classes: Vec::new(),
+            max_negative_percent: 0.0,
             provider: ExecutionProviderChoice::Auto,
             gpu_device_id: 0,
             batch_size: 8,
@@ -279,6 +281,10 @@ pub fn portable_root_dir() -> Option<PathBuf> {
     }
 }
 
+fn portable_config_root(path: &Path) -> Option<PathBuf> {
+    portable_root_dir().filter(|root| path == root.join("config.toml"))
+}
+
 impl AppConfig {
     pub fn default_config_path() -> PathBuf {
         if let Some(portable_dir) = portable_root_dir() {
@@ -297,6 +303,15 @@ impl AppConfig {
         }
         let text = fs::read_to_string(path).map_err(|e| AppError::Config(e.to_string()))?;
         let mut cfg: Self = toml::from_str(&text).map_err(|e| AppError::Config(e.to_string()))?;
+        if let Some(root) = portable_config_root(path) {
+            for value in cfg.local_paths() {
+                if !value.has_root()
+                    && !matches!(value.components().next(), Some(Component::Prefix(_)))
+                {
+                    *value = root.join(&*value);
+                }
+            }
+        }
         cfg.sanitize();
         Ok(cfg)
     }
@@ -305,11 +320,39 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| AppError::Config(e.to_string()))?;
         }
-        let text = toml::to_string_pretty(self).map_err(|e| AppError::Config(e.to_string()))?;
+        let mut config = self.clone();
+        if let Some(root) = portable_config_root(path) {
+            for value in config.local_paths() {
+                if let Ok(relative) = value.strip_prefix(&root)
+                    && !relative
+                        .components()
+                        .any(|part| part == Component::ParentDir)
+                {
+                    *value = if relative.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        relative.to_path_buf()
+                    };
+                }
+            }
+        }
+        let text = toml::to_string_pretty(&config).map_err(|e| AppError::Config(e.to_string()))?;
         let tmp = path.with_extension("toml.tmp");
         fs::write(&tmp, text).map_err(|e| AppError::Config(e.to_string()))?;
         fs::rename(&tmp, path).map_err(|e| AppError::Config(e.to_string()))?;
         Ok(())
+    }
+
+    fn local_paths(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        [
+            Some(&mut self.capture.output_dir),
+            self.ai.model_path.as_mut(),
+            self.ai.labels_path.as_mut(),
+            self.ai.onnxruntime_dll_path.as_mut(),
+            self.batch.folder_path.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn sanitize(&mut self) {
@@ -319,6 +362,11 @@ impl AppConfig {
         self.ai.confidence_threshold = self.ai.confidence_threshold.clamp(0.01, 0.99);
         self.ai.iou_threshold = self.ai.iou_threshold.clamp(0.01, 0.99);
         self.ai.min_object_count = self.ai.min_object_count.max(1);
+        self.ai.max_negative_percent = if self.ai.max_negative_percent.is_finite() {
+            self.ai.max_negative_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         self.ai.batch_size = self.ai.batch_size.clamp(1, 64);
         self.performance.frame_queue_size = self.performance.frame_queue_size.clamp(2, 128);
     }

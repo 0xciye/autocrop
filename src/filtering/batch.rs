@@ -9,7 +9,10 @@ use rayon::prelude::*;
 
 use crate::config::AiFilterConfig;
 use crate::error::{AppError, Result};
-use crate::filtering::validation::{ValidationRule, ValidationState, validate_detections};
+use crate::filtering::validation::{
+    ValidationRule, ValidationState, max_negatives_to_keep, select_uniform_keep_mask,
+    validate_detections,
+};
 use crate::inference::runtime::InferenceEngine;
 use crate::storage::deletion::{DeletionAuditLog, safe_permanent_delete, scan_png_dataset};
 use crate::storage::png_encoder::{DecodedImage, decode_png_rgb24};
@@ -33,6 +36,7 @@ pub struct BatchProgressSnapshot {
     pub processed_images: usize,
     pub valid_images: usize,
     pub invalid_images: usize,
+    pub kept_negative_images: usize,
     pub deleted_images: usize,
     pub processing_errors: usize,
     pub skipped_symlinks: usize,
@@ -54,6 +58,7 @@ impl Default for BatchProgressSnapshot {
             processed_images: 0,
             valid_images: 0,
             invalid_images: 0,
+            kept_negative_images: 0,
             deleted_images: 0,
             processing_errors: 0,
             skipped_symlinks: 0,
@@ -113,6 +118,7 @@ impl BatchFilterRunner {
         p.processed_images = 0;
         p.valid_images = 0;
         p.invalid_images = 0;
+        p.kept_negative_images = 0;
         p.deleted_images = 0;
         p.processing_errors = 0;
         p.skipped_symlinks = symlinks;
@@ -158,6 +164,7 @@ impl BatchFilterRunner {
             p.processed_images = 0;
             p.valid_images = 0;
             p.invalid_images = 0;
+            p.kept_negative_images = 0;
             p.deleted_images = 0;
             p.processing_errors = 0;
             p.speed_imgs_per_sec = 0.0;
@@ -291,11 +298,21 @@ fn execute_batch_job(
         .build()
         .map_err(|e| AppError::Inference(format!("Failed to build decode pool: {e}")))?;
 
-    let rule = ValidationRule {
-        confidence_threshold: request.ai_config.confidence_threshold,
-        min_object_count: request.ai_config.min_object_count,
-        allowed_classes: request.ai_config.allowed_classes.clone(),
+    let rule = ValidationRule::from_config(&request.ai_config);
+    let max_neg_pct = if request.ai_config.max_negative_percent.is_finite() {
+        request.ai_config.max_negative_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
     };
+    let deferred_negative_cap = max_neg_pct > 0.0 && max_neg_pct < 100.0;
+
+    struct PendingNegative {
+        path: PathBuf,
+        matched_count: usize,
+        total_detections: usize,
+        reason: String,
+    }
+    let mut pending_negatives: Vec<PendingNegative> = Vec::new();
 
     let start_time = Instant::now();
     // Bounded super-batch keeps peak RAM flat even for 100,000+ images.
@@ -362,6 +379,7 @@ fn execute_batch_job(
                 Ok(batch_dets) => {
                     let mut valid_inc = 0usize;
                     let mut invalid_inc = 0usize;
+                    let mut kept_neg_inc = 0usize;
                     let mut deleted_inc = 0usize;
                     let mut err_inc = 0usize;
 
@@ -377,7 +395,23 @@ fn execute_batch_job(
                                 reason,
                             } => {
                                 invalid_inc += 1;
-                                if request.dry_run {
+                                if max_neg_pct >= 100.0 {
+                                    kept_neg_inc += 1;
+                                    let _ = audit_log.record_kept_negative(
+                                        request.dry_run,
+                                        path,
+                                        &reason,
+                                        matched_count,
+                                        total_detections,
+                                    );
+                                } else if deferred_negative_cap {
+                                    pending_negatives.push(PendingNegative {
+                                        path: path.clone(),
+                                        matched_count,
+                                        total_detections,
+                                        reason,
+                                    });
+                                } else if request.dry_run {
                                     let _ = audit_log.record(
                                         true,
                                         path,
@@ -424,6 +458,7 @@ fn execute_batch_job(
                     p.processed_images += batch.len();
                     p.valid_images += valid_inc;
                     p.invalid_images += invalid_inc;
+                    p.kept_negative_images += kept_neg_inc;
                     p.deleted_images += deleted_inc;
                     p.processing_errors += err_inc;
                     p.elapsed_seconds = elapsed;
@@ -449,6 +484,76 @@ fn execute_batch_job(
         }
     }
 
+    if deferred_negative_cap && !pending_negatives.is_empty() {
+        let valid_total = progress.lock().valid_images;
+        let keep_count = max_negatives_to_keep(valid_total, pending_negatives.len(), max_neg_pct);
+        let keep_mask = select_uniform_keep_mask(pending_negatives.len(), keep_count);
+
+        {
+            let mut p = progress.lock();
+            p.last_message = format!(
+                "Applying negative cap (<= {:.1}%): keeping {keep_count} of {} negative image(s)...",
+                max_neg_pct,
+                pending_negatives.len()
+            );
+        }
+
+        for (neg, keep) in pending_negatives.into_iter().zip(keep_mask) {
+            wait_if_paused(pause_gate, cancel_flag);
+            if cancel_flag.load(Ordering::Acquire) {
+                audit_log.flush()?;
+                let mut p = progress.lock();
+                p.state = BatchRunState::Cancelled;
+                p.last_message = "Batch filtering cancelled by user.".to_string();
+                return Ok(());
+            }
+
+            if keep {
+                let _ = audit_log.record_kept_negative(
+                    request.dry_run,
+                    &neg.path,
+                    &neg.reason,
+                    neg.matched_count,
+                    neg.total_detections,
+                );
+                progress.lock().kept_negative_images += 1;
+            } else if request.dry_run {
+                let _ = audit_log.record(
+                    true,
+                    &neg.path,
+                    &neg.reason,
+                    neg.matched_count,
+                    neg.total_detections,
+                );
+            } else {
+                match safe_permanent_delete(
+                    &scanned.root_canonical,
+                    &neg.path,
+                    request.include_subfolders,
+                ) {
+                    Ok(()) => {
+                        let _ = audit_log.record(
+                            false,
+                            &neg.path,
+                            &neg.reason,
+                            neg.matched_count,
+                            neg.total_detections,
+                        );
+                        progress.lock().deleted_images += 1;
+                    }
+                    Err(del_err) => {
+                        tracing::error!(
+                            path = %neg.path.display(),
+                            error = %del_err,
+                            "Safe delete failed; file preserved"
+                        );
+                        progress.lock().processing_errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
     audit_log.flush()?;
     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
     let mut p = progress.lock();
@@ -457,9 +562,30 @@ fn execute_batch_job(
     p.speed_imgs_per_sec = p.processed_images as f64 / elapsed;
     p.eta_seconds = Some(0.0);
     p.last_message = if request.dry_run {
+        if max_neg_pct > 0.0 || p.kept_negative_images > 0 {
+            let would_delete = p.invalid_images.saturating_sub(p.kept_negative_images);
+            format!(
+                "Dry Run complete: {} positive, {} negative kept (cap {:.1}%), {} would be deleted, {} error(s).",
+                p.valid_images,
+                p.kept_negative_images,
+                max_neg_pct,
+                would_delete,
+                p.processing_errors
+            )
+        } else {
+            format!(
+                "Dry Run complete: {} valid, {} would be deleted, {} error(s).",
+                p.valid_images, p.invalid_images, p.processing_errors
+            )
+        }
+    } else if max_neg_pct > 0.0 || p.kept_negative_images > 0 {
         format!(
-            "Dry Run complete: {} valid, {} would be deleted, {} error(s).",
-            p.valid_images, p.invalid_images, p.processing_errors
+            "Filtering complete: {} positive kept, {} negative kept (cap {:.1}%), {} permanently deleted, {} error(s).",
+            p.valid_images,
+            p.kept_negative_images,
+            max_neg_pct,
+            p.deleted_images,
+            p.processing_errors
         )
     } else {
         format!(
